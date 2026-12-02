@@ -11,6 +11,10 @@ ENV/
 .env
 .env.*
 
+# private data
+email_import
+start.txt.txt
+
 # Packaging / builds
 build/
 dist/
