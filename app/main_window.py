@@ -13,14 +13,24 @@ import re
 import tempfile
 from datetime import datetime
 from pathlib import Path
-from PySide6.QtCore import QThread, QUrl
+from PySide6.QtCore import QSettings, QThread, QUrl, Qt
 from app.ui_main_window import Ui_MainWindow
 from app.services.mailer_worker import BulkMailerWorker
 from app.services.check_worker import EmailCheckWorker
+from app.services.brevo_client import (
+    BrevoClient,
+    BrevoError,
+    api_key_problem,
+    clean_api_key,
+    describe_email_credits,
+    html_has_embedded_images,
+)
 from app.ui_resources import APP_STYLE, resource_path
 from app.utils.template_utils import is_valid_email, normalize_mapping, safe_format
 from app.utils.html_email import prepare_html_email
-from PySide6.QtGui import QFont, QTextCharFormat, QTextCursor, QIcon, QDesktopServices
+from app.utils.excel_io import read_recipients
+from app.utils import secret_store
+from PySide6.QtGui import QFont, QTextCharFormat, QTextCursor, QIcon, QDesktopServices, QGuiApplication
 from PySide6.QtWidgets import (
     QMainWindow,
     QFileDialog,
@@ -45,16 +55,17 @@ class MainWindow(QMainWindow):
         self.ui.setupUi(self)
         self.setWindowIcon(QIcon(resource_path("assets/talis.ico")))
         self.setWindowTitle("AF Mailer")
-        self.setMinimumSize(1280, 820)
+        self.setMinimumSize(1000, 620)
 
         self.setStyleSheet(APP_STYLE)
         self._imported_html: str | None = None
+        # INI file under %APPDATA%\AF Mailer (tests redirect it with QSettings.setPath).
+        self._settings = QSettings(QSettings.IniFormat, QSettings.UserScope, "AF Mailer", "AF Mailer")
         self._configure_window()
         self._setup_footer_copyright()
-        log_font = QFont("SF Mono", 10)
-        self.ui.txtLog.setFont(log_font)
 
         self.excel_path: str | None = None
+        self.excel_row_count: int | None = None
         self.personal_pdf_folder: str | None = None
         self.common_attachments_paths: list[str] = []
         self.thread: QThread | None = None
@@ -62,38 +73,96 @@ class MainWindow(QMainWindow):
         self.check_thread: QThread | None = None
         self.check_worker: EmailCheckWorker | None = None
         self._wire()
+        self._restore_settings()
         self._refresh_mail_provider_ui()
         self._refresh_summary()
 
         self._log("Ready.")
 
     def _configure_window(self):
-        self.ui.grpRun.setTitle("Campaign activity")
-        self.ui.grpPersonalPdf.setTitle("Personalized attachments")
-        self.ui.grpPlaceholders.setTitle("Available placeholders")
-
-        self.ui.txtSubject.setTextMargins(10, 0, 10, 0)
-        self.ui.lblBody.setViewportMargins(8, 8, 8, 8)
-        self.ui.workspaceSplitter.setHandleWidth(14)
-
-        html_toolbar = QHBoxLayout()
-        import_button = QPushButton("Εισαγωγή HTML", self.ui.editorCard)
-        import_button.clicked.connect(self.import_html)
-        html_toolbar.addWidget(import_button)
-        self._html_preview_button = QPushButton("Προβολή αρχικού HTML", self.ui.editorCard)
+        self._html_preview_button = self.ui.btnViewHtml
+        self._text_editor_button = self.ui.btnTextEditor
+        self._html_status = self.ui.lblHtmlStatus
+        self.ui.btnImportHtml.clicked.connect(self.import_html)
         self._html_preview_button.clicked.connect(self.open_original_html)
-        self._html_preview_button.hide()
-        html_toolbar.addWidget(self._html_preview_button)
-        self._text_editor_button = QPushButton("Επεξεργασία κειμένου", self.ui.editorCard)
         self._text_editor_button.clicked.connect(self.use_text_editor)
-        self._text_editor_button.hide()
-        html_toolbar.addWidget(self._text_editor_button)
-        html_toolbar.addStretch()
-        self.ui.editorCard.layout().insertLayout(0, html_toolbar)
-        self._html_status = QLabel(self.ui.editorCard)
-        self._html_status.setWordWrap(True)
-        self._html_status.hide()
-        self.ui.editorCard.layout().insertWidget(1, self._html_status)
+
+        # Size the window to the screen it opens on instead of a fixed size,
+        # so nothing is cut off on small laptop screens.
+        screen = QGuiApplication.primaryScreen()
+        if screen is not None:
+            available = screen.availableGeometry()
+            width = min(max(int(available.width() * 0.9), 1000), available.width())
+            height = min(max(int(available.height() * 0.9), 620), available.height())
+            self.resize(width, height)
+            self.move(
+                available.x() + (available.width() - width) // 2,
+                available.y() + (available.height() - height) // 2,
+            )
+
+    # ---------------------------------------------------------------- settings
+    def _restore_settings(self):
+        s = self._settings
+        geometry = s.value("window/geometry")
+        if geometry is not None:
+            self.restoreGeometry(geometry)
+        splitter = s.value("window/splitter")
+        if splitter is not None:
+            self.ui.workspaceSplitter.restoreState(splitter)
+
+        provider = str(s.value("mail/provider", "outlook"))
+        index = self.ui.comboMailProvider.findData(provider)
+        if index >= 0:
+            self.ui.comboMailProvider.setCurrentIndex(index)
+        self.ui.txtGmailUser.setText(str(s.value("gmail/user", "")))
+        sender_email = str(s.value("brevo/sender_email", ""))
+        if sender_email:
+            self.ui.comboBrevoSender.setEditText(sender_email)
+        self.ui.txtBrevoSenderName.setText(str(s.value("brevo/sender_name", "")))
+
+        stored_key = secret_store.load_secret("brevo_api_key")
+        if stored_key:
+            self.ui.txtBrevoApiKey.setText(stored_key)
+            self.ui.chkBrevoRememberKey.setChecked(True)
+        # Connected after restoring, so only a deliberate uncheck forgets the key.
+        self.ui.chkBrevoRememberKey.toggled.connect(self._on_remember_key_toggled)
+
+    def _on_remember_key_toggled(self, checked: bool):
+        if not checked and secret_store.delete_secret("brevo_api_key"):
+            self._log("[BREVO] Stored API key removed from Windows.")
+
+    def _save_settings(self):
+        s = self._settings
+        s.setValue("window/geometry", self.saveGeometry())
+        s.setValue("window/splitter", self.ui.workspaceSplitter.saveState())
+        s.setValue("mail/provider", self._get_mail_provider())
+        s.setValue("gmail/user", (self.ui.txtGmailUser.text() or "").strip())
+        sender_email, sender_name = self._get_brevo_sender()
+        s.setValue("brevo/sender_email", sender_email)
+        s.setValue("brevo/sender_name", sender_name)
+
+        api_key = self._get_brevo_api_key()
+        if self.ui.chkBrevoRememberKey.isChecked() and api_key:
+            secret_store.save_secret("brevo_api_key", api_key)
+
+    def closeEvent(self, event):
+        for thread in (self.thread, self.check_thread):
+            try:
+                running = thread is not None and thread.isRunning()
+            except RuntimeError:  # underlying C++ object already deleted
+                running = False
+            if running:
+                answer = QMessageBox.question(
+                    self, "Αποστολή σε εξέλιξη",
+                    "Η αποστολή δεν έχει ολοκληρωθεί. Θέλεις σίγουρα να κλείσεις την εφαρμογή;",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+                )
+                if answer != QMessageBox.Yes:
+                    event.ignore()
+                    return
+                break
+        self._save_settings()
+        super().closeEvent(event)
 
     def import_html(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -175,16 +244,19 @@ class MainWindow(QMainWindow):
         self.ui.statusbar.setSizeGripEnabled(False)
 
     def _refresh_summary(self):
-        excel_value = self._filename_only(self.excel_path) if self.excel_path else "No Excel loaded"
-        email_column = (self.ui.comboEmailCol.currentText() or "").strip() or "Not selected"
-        attachments = len(self.common_attachments_paths)
+        excel_value = self._filename_only(self.excel_path) if self.excel_path else "—"
+        if len(excel_value) > 28:
+            excel_value = excel_value[:25] + "…"
+        email_column = (self.ui.comboEmailCol.currentText() or "").strip() or "—"
+        rows = "—" if self.excel_row_count is None else str(self.excel_row_count)
+        provider_label = (self.ui.comboMailProvider.currentText() or "").split(" (")[0] or "—"
 
-        if hasattr(self.ui, "lblSummaryExcelValue"):
-            self.ui.lblSummaryExcelValue.setText(excel_value)
-        if hasattr(self.ui, "lblSummaryRecipientsValue"):
-            self.ui.lblSummaryRecipientsValue.setText(email_column)
-        if hasattr(self.ui, "lblSummaryAttachmentsValue"):
-            self.ui.lblSummaryAttachmentsValue.setText(f"{attachments} file{'s' if attachments != 1 else ''}")
+        self.ui.lblSummaryExcelValue.setText(excel_value)
+        self.ui.lblSummaryExcelValue.setToolTip(self.excel_path or "")
+        self.ui.lblSummaryRowsValue.setText(rows)
+        self.ui.lblSummaryRecipientsValue.setText(email_column)
+        self.ui.lblSummaryProviderValue.setText(provider_label)
+        self.ui.lblSummaryAttachmentsValue.setText(str(len(self.common_attachments_paths)))
 
     def _collect_pdf_patterns(self) -> list[str]:
         patterns: list[str] = []
@@ -198,15 +270,18 @@ class MainWindow(QMainWindow):
         return patterns
 
     def _set_action_buttons_enabled(self, enabled: bool):
-        for name in ("btnRun", "btnPreview", "btnValidate", "btnCheck"):
+        for name in ("btnRun", "btnPreview", "btnValidate", "btnCheck", "comboMailProvider", "btnBrevoVerify"):
             if hasattr(self.ui, name):
                 getattr(self.ui, name).setEnabled(enabled)
 
     def _wire(self):
         self.ui.btnBrowseExcel.clicked.connect(self.pick_excel)
         self.ui.comboEmailCol.currentTextChanged.connect(self._refresh_summary)
-        if hasattr(self.ui, "comboMailProvider"):
-            self.ui.comboMailProvider.currentIndexChanged.connect(self._refresh_mail_provider_ui)
+        self.ui.comboMailProvider.currentIndexChanged.connect(self._refresh_mail_provider_ui)
+        self.ui.btnBrevoVerify.clicked.connect(self.verify_brevo)
+        # "activated" fires only on a user choice, so a name typed by hand is
+        # replaced only when the user picks another sender.
+        self.ui.comboBrevoSender.activated.connect(self._on_brevo_sender_selected)
 
         self.ui.btnAddAttachments.clicked.connect(self.add_common_attachments)
         self.ui.btnClearAttachments.clicked.connect(self.clear_common_attachments)
@@ -296,9 +371,9 @@ class MainWindow(QMainWindow):
     def pick_excel(self):
         path, _ = QFileDialog.getOpenFileName(
             self,
-            "Select Excel",
+            "Επιλογή αρχείου Excel",
             "",
-            "Excel Files (*.xlsx *.xls)",
+            "Αρχεία Excel (*.xlsx *.xls)",
         )
         if not path:
             return
@@ -312,10 +387,10 @@ class MainWindow(QMainWindow):
 
     def _load_excel_columns_and_placeholders(self, excel_path: str):
         try:
-            import pandas as pd
-
-            df = pd.read_excel(excel_path, nrows=1)
+            df = read_recipients(excel_path)
             cols = [str(c) for c in df.columns]
+            self.excel_row_count = len(df)
+            self._log(f"Rows in Excel: {self.excel_row_count}")
 
             if hasattr(self.ui, "listPlaceholders"):
                 self.ui.listPlaceholders.clear()
@@ -339,7 +414,9 @@ class MainWindow(QMainWindow):
                 self._refresh_summary()
 
         except Exception as e:
-            QMessageBox.critical(self, "Excel error", str(e))
+            self.excel_row_count = None
+            self._refresh_summary()
+            QMessageBox.critical(self, "Σφάλμα Excel", str(e))
             self._log(f"[ERROR] Excel read failed: {e}")
 
     def _progress_set(self, pct: int):
@@ -351,14 +428,97 @@ class MainWindow(QMainWindow):
         return "send"
 
     def _get_mail_provider(self) -> str:
-        if hasattr(self.ui, "comboMailProvider"):
-            data = self.ui.comboMailProvider.currentData()
-            if data:
-                return str(data).strip().lower()
-            text = (self.ui.comboMailProvider.currentText() or "").strip().lower()
-            if "gmail" in text:
-                return "gmail"
-        return "outlook"
+        data = self.ui.comboMailProvider.currentData()
+        return str(data).strip().lower() if data else "outlook"
+
+    def _get_brevo_api_key(self) -> str:
+        return clean_api_key(self.ui.txtBrevoApiKey.text() or "")
+
+    def _get_brevo_sender(self) -> tuple[str, str]:
+        email = (self.ui.comboBrevoSender.currentText() or "").strip()
+        # Entries loaded from Brevo look like "Name <email>"; keep the address only.
+        match = re.search(r"<([^<>]+)>\s*$", email)
+        if match:
+            email = match.group(1).strip()
+        name = (self.ui.txtBrevoSenderName.text() or "").strip()
+        return email, name
+
+    def _on_brevo_sender_selected(self, index: int):
+        data = self.ui.comboBrevoSender.itemData(index)
+        if isinstance(data, (tuple, list)) and len(data) == 2:
+            self.ui.txtBrevoSenderName.setText(data[1] or "")
+
+    def _set_brevo_status(self, text: str, ok: bool):
+        label = self.ui.lblBrevoStatus
+        label.setText(text)
+        label.setStyleSheet(f"color: {'#1d7a3a' if ok else '#b42318'};")
+        label.show()
+
+    def verify_brevo(self):
+        api_key = self._get_brevo_api_key()
+        if not api_key:
+            self._set_brevo_status("Συμπλήρωσε πρώτα το API key.", ok=False)
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            client = BrevoClient(api_key, timeout=20)
+            account = client.get_account()
+            senders = client.list_senders()
+        except BrevoError as exc:
+            self._set_brevo_status(str(exc), ok=False)
+            self._log(f"[BREVO] Verify failed: {exc}")
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+
+        current_email, _ = self._get_brevo_sender()
+        combo = self.ui.comboBrevoSender
+        combo.blockSignals(True)
+        combo.clear()
+        active = [s for s in senders if s.active]
+        for sender in active:
+            label = f"{sender.name} <{sender.email}>" if sender.name else sender.email
+            combo.addItem(label, (sender.email, sender.name))
+        combo.blockSignals(False)
+
+        # Keep the sender chosen earlier if Brevo still lists it; otherwise the first one.
+        match = next(
+            (i for i, s in enumerate(active) if s.email.lower() == current_email.lower()), None
+        ) if current_email else None
+        if match is not None:
+            combo.setCurrentIndex(match)
+            if not self.ui.txtBrevoSenderName.text().strip():
+                self._on_brevo_sender_selected(match)
+        elif current_email:
+            combo.setEditText(current_email)
+        elif active:
+            combo.setCurrentIndex(0)
+            self._on_brevo_sender_selected(0)
+
+        credits_text = describe_email_credits(account)
+        credits = f" · {credits_text}" if credits_text else ""
+        company = account.get("companyName") or account.get("email") or ""
+        self._set_brevo_status(
+            f"Συνδέθηκε: {company}{credits} · Επιβεβαιωμένοι αποστολείς: {len(active)}", ok=True
+        )
+        self._log(f"[BREVO] Verified. senders={len(active)}")
+
+    def _brevo_errors(self) -> list[str]:
+        errors = []
+        key_problem = api_key_problem(self._get_brevo_api_key())
+        if key_problem:
+            errors.append(key_problem)
+        sender_email, _ = self._get_brevo_sender()
+        if not sender_email:
+            errors.append("Λείπει το email αποστολέα για το Brevo.")
+        elif not is_valid_email(sender_email):
+            errors.append("Το email αποστολέα για το Brevo δεν είναι έγκυρο.")
+        if html_has_embedded_images(self._get_body_html()):
+            errors.append(
+                "Το Brevo δεν υποστηρίζει ενσωματωμένες εικόνες στο HTML. "
+                "Χρησιμοποίησε εικόνες με διαδικτυακό σύνδεσμο (https://…)."
+            )
+        return errors
 
     def _get_gmail_credentials(self) -> tuple[str, str]:
         gmail_user = ""
@@ -371,24 +531,21 @@ class MainWindow(QMainWindow):
 
     def _refresh_mail_provider_ui(self):
         provider = self._get_mail_provider()
-        is_gmail = provider == "gmail"
+        self.ui.providerStack.setCurrentIndex({"outlook": 0, "gmail": 1, "brevo": 2}.get(provider, 0))
 
-        for name in ("lblGmailUser", "txtGmailUser", "lblGmailPassword", "txtGmailPassword", "lblGmailHint"):
-            if hasattr(self.ui, name):
-                getattr(self.ui, name).setVisible(is_gmail)
-
-        if hasattr(self.ui, "radioDraft"):
-            self.ui.radioDraft.setEnabled(not is_gmail)
-            if is_gmail and self.ui.radioDraft.isChecked() and hasattr(self.ui, "radioSend"):
-                self.ui.radioSend.setChecked(True)
-            self.ui.radioDraft.setToolTip("Gmail SMTP supports Send now only." if is_gmail else "")
+        drafts_supported = provider == "outlook"
+        self.ui.radioDraft.setEnabled(drafts_supported)
+        if not drafts_supported and self.ui.radioDraft.isChecked():
+            self.ui.radioSend.setChecked(True)
+        self.ui.radioDraft.setToolTip("" if drafts_supported else "Τα πρόχειρα υποστηρίζονται μόνο με Outlook.")
+        self._refresh_summary()
 
     def add_common_attachments(self):
         paths, _ = QFileDialog.getOpenFileNames(
             self,
-            "Select common attachments",
+            "Επιλογή κοινών συνημμένων",
             "",
-            "PDF Files (*.pdf);;All Files (*.*)",
+            "Αρχεία PDF (*.pdf);;Όλα τα αρχεία (*.*)",
         )
         if not paths:
             return
@@ -411,7 +568,7 @@ class MainWindow(QMainWindow):
         self._refresh_summary()
 
     def pick_personal_pdf_folder(self):
-        folder = QFileDialog.getExistingDirectory(self, "Select personal PDF folder", "")
+        folder = QFileDialog.getExistingDirectory(self, "Επιλογή φακέλου προσωπικών PDF", "")
         if not folder:
             return
 
@@ -422,8 +579,8 @@ class MainWindow(QMainWindow):
     def add_pdf_pattern(self):
         text, ok = QInputDialog.getText(
             self,
-            "Add PDF pattern",
-            "Δώσε pattern αρχείου (π.χ. {ΕΠΩΝΥΜΟ} {ΟΝΟΜΑ}.pdf):",
+            "Νέο μοτίβο PDF",
+            "Όνομα αρχείου με πεδία του Excel (π.χ. {ΑΦΜ}.pdf):",
         )
         if not ok:
             return
@@ -442,7 +599,7 @@ class MainWindow(QMainWindow):
         lw = self.ui.listPdfPatterns
         row = lw.currentRow()
         if row < 0:
-            QMessageBox.information(self, "Remove pattern", "Διάλεξε ένα pattern από τη λίστα.")
+            QMessageBox.information(self, "Αφαίρεση μοτίβου", "Διάλεξε ένα μοτίβο από τη λίστα.")
             return
 
         item = lw.item(row)
@@ -492,13 +649,15 @@ class MainWindow(QMainWindow):
         if provider == "gmail":
             gmail_user, gmail_app_password = self._get_gmail_credentials()
             if not gmail_user:
-                errors.append("Gmail address is required.")
+                errors.append("Λείπει η διεύθυνση Gmail.")
             elif not is_valid_email(gmail_user):
-                errors.append("Gmail address is not valid.")
+                errors.append("Η διεύθυνση Gmail δεν είναι έγκυρη.")
             if not gmail_app_password:
-                errors.append("Gmail app password is required.")
+                errors.append("Λείπει ο κωδικός εφαρμογής Gmail.")
             if self._get_mode() == "draft":
-                errors.append("Gmail SMTP supports Send now only. Select Send now or use Outlook for drafts.")
+                errors.append("Τα πρόχειρα υποστηρίζονται μόνο με Outlook. Επίλεξε «Άμεση αποστολή».")
+        elif provider == "brevo":
+            errors.extend(self._brevo_errors())
 
         patterns_count = 0
         if hasattr(self.ui, "listPdfPatterns"):
@@ -532,7 +691,7 @@ class MainWindow(QMainWindow):
             if warnings:
                 msg += "\n\nΠροειδοποιήσεις:\n\n- " + "\n- ".join(warnings)
 
-            QMessageBox.critical(self, "Validate: Σφάλμα", msg)
+            QMessageBox.critical(self, "Έλεγχος: Σφάλματα", msg)
             self._log("[VALIDATE] FAIL")
             for e in errors:
                 self._log(f"[ERR] {e}")
@@ -540,11 +699,11 @@ class MainWindow(QMainWindow):
                 self._log(f"[WARN] {w}")
             return
 
-        msg = "Validate OK.\n"
+        msg = "Όλες οι ρυθμίσεις είναι σωστές.\n"
         if warnings:
             msg += "\nΠροειδοποιήσεις:\n\n- " + "\n- ".join(warnings)
 
-        QMessageBox.information(self, "Validate: OK", msg)
+        QMessageBox.information(self, "Έλεγχος: OK", msg)
         self._log("[VALIDATE] OK")
         for w in warnings:
             self._log(f"[WARN] {w}")
@@ -610,23 +769,22 @@ class MainWindow(QMainWindow):
         
     def preview_first_row(self):
         if not self.excel_path:
-            QMessageBox.critical(self, "Preview error", "Δεν έχει επιλεγεί Excel.")
+            QMessageBox.critical(self, "Προεπισκόπηση", "Δεν έχει επιλεγεί Excel.")
             return
 
         email_col = (self.ui.comboEmailCol.currentText() or "").strip()
         if not email_col:
-            QMessageBox.critical(self, "Preview error", "Δεν έχει επιλεγεί στήλη Email.")
+            QMessageBox.critical(self, "Προεπισκόπηση", "Δεν έχει επιλεγεί στήλη Email.")
             return
 
         try:
-            import pandas as pd
-            df = pd.read_excel(self.excel_path, nrows=1)
+            df = read_recipients(self.excel_path, nrows=1)
             if df.empty:
-                QMessageBox.critical(self, "Preview error", "Το Excel δεν έχει γραμμές.")
+                QMessageBox.critical(self, "Προεπισκόπηση", "Το Excel δεν έχει γραμμές.")
                 return
             row = df.iloc[0].to_dict()
         except Exception as e:
-            QMessageBox.critical(self, "Preview error", str(e))
+            QMessageBox.critical(self, "Προεπισκόπηση", str(e))
             return
 
         mapping = normalize_mapping(row)
@@ -696,7 +854,7 @@ class MainWindow(QMainWindow):
         final_text = "\n".join(preview_text)
 
         self._log("[PREVIEW] OK (1st row)")
-        self._show_email_preview_dialog("Preview (1st row)", final_text, body_html)
+        self._show_email_preview_dialog("Προεπισκόπηση (1η γραμμή)", final_text, body_html)
     
     def toggle_bold(self, checked: bool):
         fmt = QTextCharFormat()
@@ -715,18 +873,18 @@ class MainWindow(QMainWindow):
 
     def check_emails_and_pdfs(self):
         if not self.excel_path:
-            QMessageBox.critical(self, "Check error", "Δεν έχει επιλεγεί Excel.")
+            QMessageBox.critical(self, "Δοκιμή", "Δεν έχει επιλεγεί Excel.")
             return
 
         email_col = (self.ui.comboEmailCol.currentText() or "").strip()
         if not email_col:
-            QMessageBox.critical(self, "Check error", "Δεν έχει επιλεγεί στήλη Email.")
+            QMessageBox.critical(self, "Δοκιμή", "Δεν έχει επιλεγεί στήλη Email.")
             return
 
         dns_choice = QMessageBox.question(
             self,
-            "Dry Run",
-            "Enable domain DNS check for emails? (slower, more accurate)",
+            "Δοκιμή",
+            "Να ελεγχθεί και αν υπάρχουν τα domains των emails; (πιο αργό, πιο ακριβές)",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -734,6 +892,7 @@ class MainWindow(QMainWindow):
 
         self._set_action_buttons_enabled(False)
         self._progress_set(0)
+        self.ui.sideTabs.setCurrentWidget(self.ui.grpRun)
         self._log("[CHECK] Thread starting...")
 
         self.check_thread = QThread(self)
@@ -767,25 +926,25 @@ class MainWindow(QMainWindow):
         dns_lookups = results.get("dns_lookups", 0)
         self._log(f"[CHECK] Completed. dns_lookups={dns_lookups}")
         self._log(result_text)
-        self._show_preview_dialog("Έλεγχος emails & προσωπικών PDFs", result_text)
+        self._show_preview_dialog("Αποτελέσματα δοκιμής", result_text)
 
     def _on_check_failed(self, err: str):
         self._set_action_buttons_enabled(True)
         self._log(f"[CHECK ERROR] {err}")
-        QMessageBox.critical(self, "Check failed", err)
+        QMessageBox.critical(self, "Η δοκιμή απέτυχε", err)
     def start_run_thread(self):
         if not self.excel_path:
-            QMessageBox.critical(self, "Run error", "Δεν έχει επιλεγεί Excel.")
+            QMessageBox.critical(self, "Αποστολή", "Δεν έχει επιλεγεί Excel.")
             return
 
         email_col = (self.ui.comboEmailCol.currentText() or "").strip()
         if not email_col:
-            QMessageBox.critical(self, "Run error", "Δεν έχει επιλεγεί στήλη Email.")
+            QMessageBox.critical(self, "Αποστολή", "Δεν έχει επιλεγεί στήλη Email.")
             return
 
         subject_tpl = (self.ui.txtSubject.text() or "").strip()
         if not subject_tpl:
-            QMessageBox.critical(self, "Run error", "Το Subject είναι κενό.")
+            QMessageBox.critical(self, "Αποστολή", "Το θέμα είναι κενό.")
             return
 
         body_tpl = self._get_body_html()
@@ -797,33 +956,53 @@ class MainWindow(QMainWindow):
         if provider == "gmail":
             gmail_user, gmail_app_password = self._get_gmail_credentials()
             if not gmail_user:
-                QMessageBox.critical(self, "Run error", "Gmail address is required.")
+                QMessageBox.critical(self, "Αποστολή", "Λείπει η διεύθυνση Gmail.")
                 return
             if not is_valid_email(gmail_user):
-                QMessageBox.critical(self, "Run error", "Gmail address is not valid.")
+                QMessageBox.critical(self, "Αποστολή", "Η διεύθυνση Gmail δεν είναι έγκυρη.")
                 return
             if not gmail_app_password:
-                QMessageBox.critical(self, "Run error", "Gmail app password is required.")
+                QMessageBox.critical(self, "Αποστολή", "Λείπει ο κωδικός εφαρμογής Gmail.")
                 return
             if mode == "draft":
-                QMessageBox.critical(self, "Run error", "Gmail SMTP supports Send now only. Select Send now or use Outlook for drafts.")
+                QMessageBox.critical(self, "Αποστολή", "Τα πρόχειρα υποστηρίζονται μόνο με Outlook. Επίλεξε «Άμεση αποστολή».")
                 return
+        brevo_api_key = ""
+        brevo_sender_email = ""
+        brevo_sender_name = ""
+        if provider == "brevo":
+            brevo_errors = self._brevo_errors()
+            if brevo_errors:
+                QMessageBox.critical(self, "Αποστολή", "\n".join(brevo_errors))
+                return
+            brevo_api_key = self._get_brevo_api_key()
+            brevo_sender_email, brevo_sender_name = self._get_brevo_sender()
 
         require_personal = bool(self.ui.chkRequirePersonalPdf.isChecked()) if hasattr(self.ui, "chkRequirePersonalPdf") else False
         patterns = self._collect_pdf_patterns()
 
         if patterns and not self.personal_pdf_folder:
-            QMessageBox.critical(self, "Run error", "Έχεις personal PDF patterns αλλά δεν έχεις επιλέξει φάκελο personal PDFs.")
+            QMessageBox.critical(self, "Αποστολή", "Έχεις μοτίβα προσωπικών PDF αλλά δεν έχεις επιλέξει φάκελο.")
             return
         if require_personal and (not self.personal_pdf_folder or not patterns):
-            QMessageBox.critical(self, "Run error", "Το 'Απαραίτητο προσωπικό PDF' είναι ενεργό, αλλά λείπει φάκελος ή patterns.")
+            QMessageBox.critical(self, "Αποστολή", "Το «Υποχρεωτικό προσωπικό PDF» είναι ενεργό, αλλά λείπει φάκελος ή μοτίβα.")
             return
 
         common_paths = list(getattr(self, "common_attachments_paths", []))
 
-        provider_label = "Gmail" if provider == "gmail" else "Outlook"
-        if QMessageBox.question(self, "Επιβεβαίωση", f"Provider: {provider_label}\nMode: {mode}\nΣυνέχεια;") != QMessageBox.Yes:
+        provider_label = {"gmail": "Gmail", "brevo": "Brevo"}.get(provider, "Outlook")
+        mode_label = "Αποθήκευση ως πρόχειρα" if mode == "draft" else "Άμεση αποστολή"
+        rows_label = f"{self.excel_row_count}" if self.excel_row_count is not None else "όλες τις"
+        sender_line = f"\nΑποστολέας: {brevo_sender_email}" if provider == "brevo" else ""
+        confirm = QMessageBox.question(
+            self, "Επιβεβαίωση αποστολής",
+            f"Αποστολή μέσω: {provider_label}{sender_line}\nΤρόπος: {mode_label}\n"
+            f"Γραμμές Excel: {rows_label}\n\nΝα ξεκινήσει;",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        if confirm != QMessageBox.Yes:
             return
+        self.ui.sideTabs.setCurrentWidget(self.ui.grpRun)
 
         self._set_action_buttons_enabled(False)
         self._progress_set(0)
@@ -843,6 +1022,9 @@ class MainWindow(QMainWindow):
             mail_provider=provider,
             gmail_user=gmail_user,
             gmail_app_password=gmail_app_password,
+            brevo_api_key=brevo_api_key,
+            brevo_sender_email=brevo_sender_email,
+            brevo_sender_name=brevo_sender_name,
         )
         self.worker.moveToThread(self.thread)
 
@@ -873,11 +1055,13 @@ class MainWindow(QMainWindow):
 
         QMessageBox.information(
             self,
-            "ΟΚ",
+            "Η αποστολή ολοκληρώθηκε",
             (
-                f"Ολοκληρώθηκε.\nProvider: {provider}\nMode: {mode}\nok={ok}\nskipped={skipped}\n"
-                f"missing_personal={miss}\n"
-                f"report={report_path or 'not saved'}"
+                f"Μέσω: {provider} · {'Πρόχειρα' if mode == 'draft' else 'Άμεση αποστολή'}\n\n"
+                f"Επιτυχίες: {ok}\n"
+                f"Παραλείψεις / σφάλματα: {skipped}\n"
+                f"Χωρίς υποχρεωτικό PDF: {miss}\n\n"
+                f"Αναφορά: {report_path or 'δεν αποθηκεύτηκε'}"
             ),
         )
         if report_path:
@@ -887,4 +1071,4 @@ class MainWindow(QMainWindow):
         self._set_action_buttons_enabled(True)
 
         self._log(f"[THREAD ERROR] {err}")
-        QMessageBox.critical(self, "Run failed", err)
+        QMessageBox.critical(self, "Η αποστολή απέτυχε", err)

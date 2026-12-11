@@ -10,8 +10,10 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal
 
+from app.utils.excel_io import read_recipients
 from app.utils.template_utils import is_valid_email, normalize_mapping, safe_format
 from app.utils.html_email import prepare_html_email
+from app.services.brevo_client import BrevoClient
 
 """
 AF Mailer
@@ -42,6 +44,9 @@ class BulkMailerWorker(QObject):
         mail_provider: str = "outlook",
         gmail_user: str = "",
         gmail_app_password: str = "",
+        brevo_api_key: str = "",
+        brevo_sender_email: str = "",
+        brevo_sender_name: str = "",
     ):
         super().__init__()
         self.excel_path = excel_path
@@ -56,6 +61,9 @@ class BulkMailerWorker(QObject):
         self.mail_provider = (mail_provider or "outlook").strip().lower()
         self.gmail_user = (gmail_user or "").strip()
         self.gmail_app_password = (gmail_app_password or "").strip()
+        self.brevo_api_key = (brevo_api_key or "").strip()
+        self.brevo_sender_email = (brevo_sender_email or "").strip()
+        self.brevo_sender_name = (brevo_sender_name or "").strip()
 
     def _connect_gmail(self) -> smtplib.SMTP:
         if not self.gmail_user:
@@ -131,9 +139,7 @@ class BulkMailerWorker(QObject):
     def run(self):
         smtp: smtplib.SMTP | None = None
         try:
-            import pandas as pd
-
-            df = pd.read_excel(self.excel_path)
+            df = read_recipients(self.excel_path)
             if df.empty:
                 self.failed.emit("Το Excel δεν έχει γραμμές.")
                 return
@@ -142,13 +148,19 @@ class BulkMailerWorker(QObject):
                 self.failed.emit(f"Η στήλη Email '{self.email_col}' δεν υπάρχει στο Excel.")
                 return
 
-            provider = self.mail_provider if self.mail_provider in {"outlook", "gmail"} else "outlook"
+            provider = self.mail_provider if self.mail_provider in {"outlook", "gmail", "brevo"} else "outlook"
             outlook = None
+            brevo: BrevoClient | None = None
+            if provider in {"gmail", "brevo"} and self.mode == "draft":
+                self.failed.emit("Τα πρόχειρα υποστηρίζονται μόνο με Outlook. Επίλεξε «Άμεση αποστολή».")
+                return
             if provider == "gmail":
-                if self.mode == "draft":
-                    self.failed.emit("Gmail SMTP supports Send now only. Use Outlook for Save draft.")
-                    return
                 smtp = self._connect_gmail()
+            elif provider == "brevo":
+                if not self.brevo_sender_email:
+                    self.failed.emit("Λείπει το email αποστολέα για το Brevo.")
+                    return
+                brevo = BrevoClient(self.brevo_api_key)
             else:
                 import win32com.client as win32
 
@@ -247,6 +259,17 @@ class BulkMailerWorker(QObject):
                             raise RuntimeError("Gmail SMTP connection is not available.")
                         msg = self._build_gmail_message(email, subject, body_html, attachments_to_send)
                         smtp.send_message(msg)
+                    elif provider == "brevo":
+                        if brevo is None:
+                            raise RuntimeError("Brevo connection is not available.")
+                        brevo.send_email(
+                            self.brevo_sender_email,
+                            self.brevo_sender_name,
+                            email,
+                            subject,
+                            body_html,
+                            attachments_to_send,
+                        )
                     else:
                         if outlook is None:
                             raise RuntimeError("Outlook connection is not available.")
