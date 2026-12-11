@@ -5,6 +5,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal
 
+from app.utils.excel_io import read_recipients
 from app.utils.template_utils import is_valid_email, normalize_mapping, safe_format
 
 
@@ -31,9 +32,7 @@ class EmailCheckWorker(QObject):
 
     def run(self):
         try:
-            import pandas as pd
-
-            df = pd.read_excel(self.excel_path)
+            df = read_recipients(self.excel_path)
             if df.empty:
                 self.failed.emit("Το Excel δεν έχει γραμμές.")
                 return

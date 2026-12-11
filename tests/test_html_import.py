@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from app.main_window import MainWindow
@@ -19,6 +20,22 @@ class HtmlImportTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
+        # Keep tests away from the user's real settings and stored API key.
+        cls._settings_dir = tempfile.TemporaryDirectory()
+        QSettings.setPath(QSettings.IniFormat, QSettings.UserScope, cls._settings_dir.name)
+        cls._secret_patches = [
+            patch("app.utils.secret_store.load_secret", return_value=""),
+            patch("app.utils.secret_store.save_secret", return_value=True),
+            patch("app.utils.secret_store.delete_secret", return_value=True),
+        ]
+        for p in cls._secret_patches:
+            p.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        for p in cls._secret_patches:
+            p.stop()
+        cls._settings_dir.cleanup()
 
     def setUp(self):
         self.image = b"inline-image-test"
@@ -100,6 +117,10 @@ class HtmlImportTests(unittest.TestCase):
         mail.Send.assert_not_called()
         mail.Save.assert_not_called()
 
+    @unittest.skipUnless(
+        (Path(__file__).resolve().parents[1] / "email_import" / "elsekek").is_dir(),
+        "private sample email_import/elsekek is not in the repository",
+    )
     def test_original_email_preserves_content_styles_links_and_logo(self):
         folder = Path(__file__).resolve().parents[1] / "email_import" / "elsekek"
         original = (folder / "original.html").read_text(encoding="utf-8")

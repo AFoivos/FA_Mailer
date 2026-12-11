@@ -1,509 +1,546 @@
 from __future__ import annotations
 
+"""
+AF Mailer
+Copyright (c) 2026 Φοίβος Γεώργιος Αμπατζής
+
+All rights reserved.
+Unauthorized copying, modification or distribution is prohibited.
+
+Main window layout.
+
+Layout (designed to fit 1024x640 and scale up):
+    ┌ top bar: app title · summary chips ───────────────────────────────┐
+    │ setup (scrollable) │ composer (subject + editor) │ tabs: fields/log │
+    └ action bar: validate · preview · dry run · progress · mode · send ┘
+"""
+
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QFrame,
-    QGridLayout,
-    QGroupBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QListWidget,
     QMainWindow,
-    QMenuBar,
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QRadioButton,
+    QScrollArea,
     QSizePolicy,
     QSplitter,
     QStatusBar,
+    QTabWidget,
     QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
 
+def _label(text: str, parent: QWidget, name: str = "FieldLabel", wrap: bool = False) -> QLabel:
+    lbl = QLabel(text, parent)
+    lbl.setObjectName(name)
+    lbl.setWordWrap(wrap)
+    return lbl
+
+
+def _button(text: str, parent: QWidget, name: str, variant: str | None = None) -> QPushButton:
+    btn = QPushButton(text, parent)
+    btn.setObjectName(name)
+    btn.setCursor(Qt.PointingHandCursor)
+    if variant:
+        btn.setProperty("variant", variant)
+    return btn
+
+
+class PageSwitcher(QWidget):
+    """Shows one child page at a time; unlike QStackedWidget it takes the
+    height of the visible page only, so short pages leave no empty gap."""
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self._layout = QVBoxLayout(self)
+        self._layout.setContentsMargins(0, 0, 0, 0)
+        self._pages: list[QWidget] = []
+        self._current = -1
+
+    def addWidget(self, page: QWidget):
+        self._pages.append(page)
+        self._layout.addWidget(page)
+        if self._current < 0:
+            self.setCurrentIndex(0)
+        else:
+            page.hide()
+
+    def count(self) -> int:
+        return len(self._pages)
+
+    def currentIndex(self) -> int:
+        return self._current
+
+    def setCurrentIndex(self, index: int):
+        if not 0 <= index < len(self._pages):
+            return
+        self._current = index
+        for i, page in enumerate(self._pages):
+            page.setVisible(i == index)
+
+
+def _card(parent: QWidget, title: str) -> tuple[QFrame, QVBoxLayout]:
+    card = QFrame(parent)
+    card.setObjectName("Card")
+    layout = QVBoxLayout(card)
+    layout.setContentsMargins(14, 12, 14, 14)
+    layout.setSpacing(6)
+    layout.addWidget(_label(title, card, "CardTitle"))
+    return card, layout
+
+
 class Ui_MainWindow(object):
     def setupUi(self, MainWindow: QMainWindow):
         if not MainWindow.objectName():
             MainWindow.setObjectName("MainWindow")
-        MainWindow.resize(1440, 920)
+        MainWindow.setWindowTitle("AF Mailer")
 
         self.centralwidget = QWidget(MainWindow)
         self.centralwidget.setObjectName("centralwidget")
-        self.rootLayout = QVBoxLayout(self.centralwidget)
-        self.rootLayout.setContentsMargins(24, 20, 24, 20)
-        self.rootLayout.setSpacing(18)
+        root = QVBoxLayout(self.centralwidget)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
 
-        self._build_header()
-        self._build_workspace()
+        root.addWidget(self._build_top_bar())
+
+        self.workspaceSplitter = QSplitter(Qt.Horizontal, self.centralwidget)
+        self.workspaceSplitter.setObjectName("workspaceSplitter")
+        self.workspaceSplitter.setChildrenCollapsible(False)
+        self.workspaceSplitter.setHandleWidth(8)
+        self.workspaceSplitter.addWidget(self._build_setup_panel())
+        self.workspaceSplitter.addWidget(self._build_composer())
+        self.workspaceSplitter.addWidget(self._build_side_tabs())
+        self.workspaceSplitter.setStretchFactor(0, 0)
+        self.workspaceSplitter.setStretchFactor(1, 1)
+        self.workspaceSplitter.setStretchFactor(2, 0)
+        self.workspaceSplitter.setSizes([360, 700, 300])
+
+        body = QWidget(self.centralwidget)
+        body_layout = QVBoxLayout(body)
+        body_layout.setContentsMargins(12, 12, 12, 12)
+        body_layout.addWidget(self.workspaceSplitter)
+        root.addWidget(body, 1)
+
+        root.addWidget(self._build_action_bar())
 
         MainWindow.setCentralWidget(self.centralwidget)
-
-        self.menubar = QMenuBar(MainWindow)
-        self.menubar.setObjectName("menubar")
-        MainWindow.setMenuBar(self.menubar)
 
         self.statusbar = QStatusBar(MainWindow)
         self.statusbar.setObjectName("statusbar")
         MainWindow.setStatusBar(self.statusbar)
 
-        self.retranslateUi(MainWindow)
+    # ------------------------------------------------------------------ top bar
+    def _build_top_bar(self) -> QFrame:
+        bar = QFrame(self.centralwidget)
+        bar.setObjectName("TopBar")
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(18, 10, 18, 10)
+        layout.setSpacing(18)
 
-    def _build_header(self):
-        self.headerCard = QFrame(self.centralwidget)
-        self.headerCard.setObjectName("HeaderCard")
-        header_layout = QHBoxLayout(self.headerCard)
-        header_layout.setContentsMargins(28, 24, 28, 24)
-        header_layout.setSpacing(20)
+        title_box = QVBoxLayout()
+        title_box.setSpacing(0)
+        title_box.addWidget(_label("AF Mailer", bar, "AppTitle"))
+        title_box.addWidget(_label("Μαζική αποστολή με προσωπικά συνημμένα", bar, "AppSubtitle"))
+        layout.addLayout(title_box)
+        layout.addStretch(1)
 
-        title_layout = QVBoxLayout()
-        title_layout.setSpacing(6)
+        def chip(caption: str, initial: str) -> QLabel:
+            frame = QFrame(bar)
+            frame.setObjectName("Chip")
+            chip_layout = QVBoxLayout(frame)
+            chip_layout.setContentsMargins(12, 4, 12, 4)
+            chip_layout.setSpacing(0)
+            chip_layout.addWidget(_label(caption, frame, "ChipLabel"))
+            value = _label(initial, frame, "ChipValue")
+            chip_layout.addWidget(value)
+            layout.addWidget(frame)
+            return value
 
-        self.lblEyebrow = QLabel(self.headerCard)
-        self.lblEyebrow.setObjectName("lblEyebrow")
-        title_layout.addWidget(self.lblEyebrow)
+        self.lblSummaryExcelValue = chip("Excel", "—")
+        self.lblSummaryRowsValue = chip("Γραμμές", "—")
+        self.lblSummaryRecipientsValue = chip("Στήλη email", "—")
+        self.lblSummaryProviderValue = chip("Αποστολή μέσω", "Outlook")
+        self.lblSummaryAttachmentsValue = chip("Κοινά συνημμένα", "0")
+        return bar
 
-        self.lblHeroTitle = QLabel(self.headerCard)
-        self.lblHeroTitle.setObjectName("lblHeroTitle")
-        self.lblHeroTitle.setWordWrap(True)
-        title_layout.addWidget(self.lblHeroTitle)
+    # ------------------------------------------------------------- setup panel
+    def _build_setup_panel(self) -> QScrollArea:
+        scroll = QScrollArea(self.centralwidget)
+        scroll.setObjectName("SetupScroll")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setMinimumWidth(310)
 
-        self.lblHeroSubtitle = QLabel(self.headerCard)
-        self.lblHeroSubtitle.setObjectName("lblHeroSubtitle")
-        self.lblHeroSubtitle.setWordWrap(True)
-        title_layout.addWidget(self.lblHeroSubtitle)
-        title_layout.addStretch()
+        content = QWidget()
+        content.setObjectName("SetupContent")
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(0, 0, 6, 0)
+        layout.setSpacing(10)
 
-        header_layout.addLayout(title_layout, 1)
+        layout.addWidget(self._build_recipients_card(content))
+        layout.addWidget(self._build_sender_card(content))
+        layout.addWidget(self._build_personal_pdf_card(content))
+        layout.addWidget(self._build_shared_attachments_card(content))
+        layout.addStretch(1)
 
-        summary_layout = QVBoxLayout()
-        summary_layout.setSpacing(10)
+        scroll.setWidget(content)
+        self.setupScroll = scroll
+        return scroll
 
-        self.summaryCard = QFrame(self.headerCard)
-        self.summaryCard.setObjectName("SummaryCard")
-        summary_grid = QGridLayout(self.summaryCard)
-        summary_grid.setContentsMargins(18, 16, 18, 16)
-        summary_grid.setHorizontalSpacing(18)
-        summary_grid.setVerticalSpacing(10)
+    def _build_recipients_card(self, parent: QWidget) -> QFrame:
+        card, layout = _card(parent, "1 · Παραλήπτες")
 
-        self.lblSummaryExcelLabel = QLabel(self.summaryCard)
-        self.lblSummaryExcelLabel.setObjectName("MetricLabel")
-        summary_grid.addWidget(self.lblSummaryExcelLabel, 0, 0)
-
-        self.lblSummaryExcelValue = QLabel(self.summaryCard)
-        self.lblSummaryExcelValue.setObjectName("MetricValue")
-        summary_grid.addWidget(self.lblSummaryExcelValue, 1, 0)
-
-        self.lblSummaryRecipientsLabel = QLabel(self.summaryCard)
-        self.lblSummaryRecipientsLabel.setObjectName("MetricLabel")
-        summary_grid.addWidget(self.lblSummaryRecipientsLabel, 0, 1)
-
-        self.lblSummaryRecipientsValue = QLabel(self.summaryCard)
-        self.lblSummaryRecipientsValue.setObjectName("MetricValue")
-        summary_grid.addWidget(self.lblSummaryRecipientsValue, 1, 1)
-
-        self.lblSummaryAttachmentsLabel = QLabel(self.summaryCard)
-        self.lblSummaryAttachmentsLabel.setObjectName("MetricLabel")
-        summary_grid.addWidget(self.lblSummaryAttachmentsLabel, 0, 2)
-
-        self.lblSummaryAttachmentsValue = QLabel(self.summaryCard)
-        self.lblSummaryAttachmentsValue.setObjectName("MetricValue")
-        summary_grid.addWidget(self.lblSummaryAttachmentsValue, 1, 2)
-
-        summary_layout.addWidget(self.summaryCard)
-        header_layout.addLayout(summary_layout)
-
-        self.rootLayout.addWidget(self.headerCard)
-
-    def _build_workspace(self):
-        self.workspaceSplitter = QSplitter(Qt.Horizontal, self.centralwidget)
-        self.workspaceSplitter.setObjectName("workspaceSplitter")
-        self.workspaceSplitter.setChildrenCollapsible(False)
-
-        self._build_left_sidebar()
-        self._build_compose_center()
-        self._build_right_sidebar()
-
-        self.workspaceSplitter.addWidget(self.leftSidebar)
-        self.workspaceSplitter.addWidget(self.composePanel)
-        self.workspaceSplitter.addWidget(self.rightSidebar)
-        self.workspaceSplitter.setStretchFactor(0, 0)
-        self.workspaceSplitter.setStretchFactor(1, 1)
-        self.workspaceSplitter.setStretchFactor(2, 0)
-        self.workspaceSplitter.setSizes([300, 760, 320])
-
-        self.rootLayout.addWidget(self.workspaceSplitter, 1)
-
-    def _build_left_sidebar(self):
-        self.leftSidebar = QFrame(self.centralwidget)
-        self.leftSidebar.setObjectName("SidebarCard")
-        self.leftSidebar.setMinimumWidth(280)
-        left_layout = QVBoxLayout(self.leftSidebar)
-        left_layout.setContentsMargins(18, 18, 18, 18)
-        left_layout.setSpacing(16)
-
-        self.lblSetupTitle = QLabel(self.leftSidebar)
-        self.lblSetupTitle.setObjectName("PanelTitle")
-        left_layout.addWidget(self.lblSetupTitle)
-
-        self.dataCard = QFrame(self.leftSidebar)
-        self.dataCard.setObjectName("PanelSection")
-        data_layout = QVBoxLayout(self.dataCard)
-        data_layout.setContentsMargins(16, 16, 16, 16)
-        data_layout.setSpacing(12)
-
-        self.lblDataTitle = QLabel(self.dataCard)
-        self.lblDataTitle.setObjectName("SectionTitle")
-        data_layout.addWidget(self.lblDataTitle)
-
-        self.lblExcel = QLabel(self.dataCard)
-        self.lblExcel.setObjectName("FieldLabel")
-        data_layout.addWidget(self.lblExcel)
-
-        excel_row = QHBoxLayout()
-        excel_row.setSpacing(8)
-        self.txtExcel = QLineEdit(self.dataCard)
+        layout.addWidget(_label("Αρχείο Excel", card))
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        self.txtExcel = QLineEdit(card)
         self.txtExcel.setObjectName("txtExcel")
         self.txtExcel.setReadOnly(True)
-        excel_row.addWidget(self.txtExcel, 1)
+        self.txtExcel.setPlaceholderText("Δεν έχει επιλεγεί αρχείο")
+        row.addWidget(self.txtExcel, 1)
+        self.btnBrowseExcel = _button("Επιλογή…", card, "btnBrowseExcel")
+        row.addWidget(self.btnBrowseExcel)
+        layout.addLayout(row)
 
-        self.btnBrowseExcel = QPushButton(self.dataCard)
-        self.btnBrowseExcel.setObjectName("btnBrowseExcel")
-        excel_row.addWidget(self.btnBrowseExcel)
-        data_layout.addLayout(excel_row)
-
-        self.lblEmailCol = QLabel(self.dataCard)
-        self.lblEmailCol.setObjectName("FieldLabel")
-        data_layout.addWidget(self.lblEmailCol)
-
-        self.comboEmailCol = QComboBox(self.dataCard)
+        layout.addWidget(_label("Στήλη email", card))
+        self.comboEmailCol = QComboBox(card)
         self.comboEmailCol.setObjectName("comboEmailCol")
-        data_layout.addWidget(self.comboEmailCol)
+        layout.addWidget(self.comboEmailCol)
+        return card
 
-        self.lblMailProvider = QLabel(self.dataCard)
-        self.lblMailProvider.setObjectName("FieldLabel")
-        data_layout.addWidget(self.lblMailProvider)
+    def _build_sender_card(self, parent: QWidget) -> QFrame:
+        card, layout = _card(parent, "2 · Αποστολέας")
 
-        self.comboMailProvider = QComboBox(self.dataCard)
+        layout.addWidget(_label("Αποστολή μέσω", card))
+        self.comboMailProvider = QComboBox(card)
         self.comboMailProvider.setObjectName("comboMailProvider")
-        data_layout.addWidget(self.comboMailProvider)
+        self.comboMailProvider.addItem("Outlook (εφαρμογή υπολογιστή)", "outlook")
+        self.comboMailProvider.addItem("Gmail (SMTP)", "gmail")
+        self.comboMailProvider.addItem("Brevo (API)", "brevo")
+        layout.addWidget(self.comboMailProvider)
 
-        self.lblGmailUser = QLabel(self.dataCard)
-        self.lblGmailUser.setObjectName("FieldLabel")
-        data_layout.addWidget(self.lblGmailUser)
+        self.providerStack = PageSwitcher(card)
+        self.providerStack.setObjectName("providerStack")
 
-        self.txtGmailUser = QLineEdit(self.dataCard)
+        # Outlook page
+        outlook_page = QWidget()
+        outlook_layout = QVBoxLayout(outlook_page)
+        outlook_layout.setContentsMargins(0, 4, 0, 0)
+        outlook_layout.addWidget(_label(
+            "Χρησιμοποιείται ο προεπιλεγμένος λογαριασμός του Outlook σε αυτόν τον υπολογιστή. "
+            "Υποστηρίζει και αποθήκευση ως πρόχειρα.",
+            outlook_page, "HelperLabel", wrap=True,
+        ))
+        self.providerStack.addWidget(outlook_page)
+
+        # Gmail page
+        gmail_page = QWidget()
+        gmail_layout = QVBoxLayout(gmail_page)
+        gmail_layout.setContentsMargins(0, 4, 0, 0)
+        gmail_layout.setSpacing(6)
+        self.lblGmailUser = _label("Διεύθυνση Gmail", gmail_page)
+        gmail_layout.addWidget(self.lblGmailUser)
+        self.txtGmailUser = QLineEdit(gmail_page)
         self.txtGmailUser.setObjectName("txtGmailUser")
-        data_layout.addWidget(self.txtGmailUser)
-
-        self.lblGmailPassword = QLabel(self.dataCard)
-        self.lblGmailPassword.setObjectName("FieldLabel")
-        data_layout.addWidget(self.lblGmailPassword)
-
-        self.txtGmailPassword = QLineEdit(self.dataCard)
+        self.txtGmailUser.setPlaceholderText("name@gmail.com")
+        gmail_layout.addWidget(self.txtGmailUser)
+        self.lblGmailPassword = _label("Κωδικός εφαρμογής (App password)", gmail_page)
+        gmail_layout.addWidget(self.lblGmailPassword)
+        self.txtGmailPassword = QLineEdit(gmail_page)
         self.txtGmailPassword.setObjectName("txtGmailPassword")
         self.txtGmailPassword.setEchoMode(QLineEdit.EchoMode.Password)
-        data_layout.addWidget(self.txtGmailPassword)
+        self.txtGmailPassword.setPlaceholderText("16 χαρακτήρες")
+        gmail_layout.addWidget(self.txtGmailPassword)
+        self.lblGmailHint = _label(
+            "Χρησιμοποίησε κωδικό εφαρμογής Google, όχι τον κανονικό κωδικό σου.",
+            gmail_page, "HelperLabel", wrap=True,
+        )
+        gmail_layout.addWidget(self.lblGmailHint)
+        self.providerStack.addWidget(gmail_page)
 
-        self.lblGmailHint = QLabel(self.dataCard)
-        self.lblGmailHint.setObjectName("HelperLabel")
-        self.lblGmailHint.setWordWrap(True)
-        data_layout.addWidget(self.lblGmailHint)
+        # Brevo page
+        brevo_page = QWidget()
+        brevo_layout = QVBoxLayout(brevo_page)
+        brevo_layout.setContentsMargins(0, 4, 0, 0)
+        brevo_layout.setSpacing(6)
+        brevo_layout.addWidget(_label("API key", brevo_page))
+        key_row = QHBoxLayout()
+        key_row.setSpacing(6)
+        self.txtBrevoApiKey = QLineEdit(brevo_page)
+        self.txtBrevoApiKey.setObjectName("txtBrevoApiKey")
+        self.txtBrevoApiKey.setEchoMode(QLineEdit.EchoMode.Password)
+        self.txtBrevoApiKey.setPlaceholderText("xkeysib-…")
+        key_row.addWidget(self.txtBrevoApiKey, 1)
+        self.btnBrevoVerify = _button("Έλεγχος", brevo_page, "btnBrevoVerify")
+        key_row.addWidget(self.btnBrevoVerify)
+        brevo_layout.addLayout(key_row)
+        self.chkBrevoRememberKey = QCheckBox("Απομνημόνευση κλειδιού", brevo_page)
+        self.chkBrevoRememberKey.setToolTip(
+            "Το κλειδί αποθηκεύεται κρυπτογραφημένο στη Διαχείριση διαπιστευτηρίων των Windows."
+        )
+        self.chkBrevoRememberKey.setObjectName("chkBrevoRememberKey")
+        brevo_layout.addWidget(self.chkBrevoRememberKey)
+        self.lblBrevoStatus = _label("", brevo_page, "HelperLabel", wrap=True)
+        self.lblBrevoStatus.hide()
+        brevo_layout.addWidget(self.lblBrevoStatus)
 
-        left_layout.addWidget(self.dataCard)
+        brevo_layout.addWidget(_label("Email αποστολέα", brevo_page))
+        self.comboBrevoSender = QComboBox(brevo_page)
+        self.comboBrevoSender.setObjectName("comboBrevoSender")
+        self.comboBrevoSender.setEditable(True)
+        self.comboBrevoSender.lineEdit().setPlaceholderText("επιβεβαιωμένος αποστολέας στο Brevo")
+        brevo_layout.addWidget(self.comboBrevoSender)
+        brevo_layout.addWidget(_label("Όνομα αποστολέα", brevo_page))
+        self.txtBrevoSenderName = QLineEdit(brevo_page)
+        self.txtBrevoSenderName.setObjectName("txtBrevoSenderName")
+        self.txtBrevoSenderName.setPlaceholderText("π.χ. Λογιστήριο")
+        self.txtBrevoSenderName.setMaxLength(70)
+        brevo_layout.addWidget(self.txtBrevoSenderName)
+        brevo_layout.addWidget(_label(
+            "Οι εικόνες στο HTML πρέπει να είναι διαδικτυακοί σύνδεσμοι (https://…). "
+            "Τα ονόματα συνημμένων αποστέλλονται με λατινικούς χαρακτήρες.",
+            brevo_page, "HelperLabel", wrap=True,
+        ))
+        self.providerStack.addWidget(brevo_page)
 
-        self.grpPlaceholders = QGroupBox(self.leftSidebar)
-        self.grpPlaceholders.setObjectName("grpPlaceholders")
-        placeholders_layout = QVBoxLayout(self.grpPlaceholders)
-        placeholders_layout.setContentsMargins(16, 18, 16, 16)
-        placeholders_layout.setSpacing(10)
+        layout.addWidget(self.providerStack)
+        return card
 
-        self.lblPhHint = QLabel(self.grpPlaceholders)
-        self.lblPhHint.setObjectName("HelperLabel")
-        self.lblPhHint.setWordWrap(True)
-        placeholders_layout.addWidget(self.lblPhHint)
+    def _build_personal_pdf_card(self, parent: QWidget) -> QFrame:
+        card, layout = _card(parent, "3 · Προσωπικά PDF")
+        self.grpPersonalPdf = card
 
-        self.listPlaceholders = QListWidget(self.grpPlaceholders)
-        self.listPlaceholders.setObjectName("listPlaceholders")
-        self.listPlaceholders.setSelectionMode(QAbstractItemView.ExtendedSelection)
-        placeholders_layout.addWidget(self.listPlaceholders, 1)
-        left_layout.addWidget(self.grpPlaceholders, 1)
+        layout.addWidget(_label(
+            "Κάθε παραλήπτης παίρνει το δικό του αρχείο, με βάση τις τιμές της γραμμής του.",
+            card, "HelperLabel", wrap=True,
+        ))
+        layout.addWidget(_label("Φάκελος PDF", card))
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        self.txtPdfFolderName = QLineEdit(card)
+        self.txtPdfFolderName.setObjectName("txtPdfFolderName")
+        self.txtPdfFolderName.setReadOnly(True)
+        self.txtPdfFolderName.setPlaceholderText("Δεν έχει επιλεγεί φάκελος")
+        row.addWidget(self.txtPdfFolderName, 1)
+        self.btnBrowsePdfFolder = _button("Επιλογή…", card, "btnBrowsePdfFolder")
+        row.addWidget(self.btnBrowsePdfFolder)
+        layout.addLayout(row)
 
-    def _build_compose_center(self):
-        self.composePanel = QFrame(self.centralwidget)
-        self.composePanel.setObjectName("ComposePanel")
-        self.composePanel.setMinimumWidth(560)
-        compose_layout = QVBoxLayout(self.composePanel)
-        compose_layout.setContentsMargins(0, 0, 0, 0)
-        compose_layout.setSpacing(16)
+        layout.addWidget(_label("Μοτίβα ονόματος αρχείου", card))
+        self.listPdfPatterns = QListWidget(card)
+        self.listPdfPatterns.setObjectName("listPdfPatterns")
+        self.listPdfPatterns.setMinimumHeight(64)
+        self.listPdfPatterns.setMaximumHeight(110)
+        layout.addWidget(self.listPdfPatterns)
 
-        self.composeCard = QFrame(self.composePanel)
-        self.composeCard.setObjectName("ComposeCard")
-        compose_card_layout = QVBoxLayout(self.composeCard)
-        compose_card_layout.setContentsMargins(24, 22, 24, 22)
-        compose_card_layout.setSpacing(16)
+        buttons = QHBoxLayout()
+        buttons.setSpacing(6)
+        self.btnAddPdfPattern = _button("Προσθήκη", card, "btnAddPdfPattern")
+        buttons.addWidget(self.btnAddPdfPattern)
+        self.btnRemovePdfPattern = _button("Αφαίρεση", card, "btnRemovePdfPattern")
+        buttons.addWidget(self.btnRemovePdfPattern)
+        buttons.addStretch(1)
+        layout.addLayout(buttons)
 
-        compose_header = QHBoxLayout()
-        compose_header.setSpacing(12)
+        self.chkRequirePersonalPdf = QCheckBox("Υποχρεωτικό προσωπικό PDF", card)
+        self.chkRequirePersonalPdf.setToolTip(
+            "Αν λείπει το προσωπικό PDF ενός παραλήπτη, το email του δεν αποστέλλεται."
+        )
+        self.chkRequirePersonalPdf.setObjectName("chkRequirePersonalPdf")
+        layout.addWidget(self.chkRequirePersonalPdf)
+        return card
 
-        compose_title_layout = QVBoxLayout()
-        compose_title_layout.setSpacing(4)
+    def _build_shared_attachments_card(self, parent: QWidget) -> QFrame:
+        card, layout = _card(parent, "4 · Κοινά συνημμένα")
+        self.attachmentsCard = card
 
-        self.lblComposeTitle = QLabel(self.composeCard)
-        self.lblComposeTitle.setObjectName("PanelTitle")
-        compose_title_layout.addWidget(self.lblComposeTitle)
+        layout.addWidget(_label("Αρχεία που πηγαίνουν σε όλους τους παραλήπτες.", card, "HelperLabel", wrap=True))
+        self.listAttachments = QListWidget(card)
+        self.listAttachments.setObjectName("listAttachments")
+        self.listAttachments.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.listAttachments.setMinimumHeight(56)
+        self.listAttachments.setMaximumHeight(110)
+        layout.addWidget(self.listAttachments)
 
-        self.lblComposeSubtitle = QLabel(self.composeCard)
-        self.lblComposeSubtitle.setObjectName("HelperLabel")
-        self.lblComposeSubtitle.setWordWrap(True)
-        compose_title_layout.addWidget(self.lblComposeSubtitle)
-        compose_header.addLayout(compose_title_layout, 1)
+        buttons = QHBoxLayout()
+        buttons.setSpacing(6)
+        self.btnAddAttachments = _button("Προσθήκη αρχείων", card, "btnAddAttachments")
+        buttons.addWidget(self.btnAddAttachments)
+        self.btnClearAttachments = _button("Καθαρισμός", card, "btnClearAttachments")
+        buttons.addWidget(self.btnClearAttachments)
+        buttons.addStretch(1)
+        layout.addLayout(buttons)
+        return card
 
-        self.modeCard = QFrame(self.composeCard)
-        self.modeCard.setObjectName("ModeCard")
-        mode_layout = QHBoxLayout(self.modeCard)
-        mode_layout.setContentsMargins(14, 12, 14, 12)
-        mode_layout.setSpacing(14)
+    # ---------------------------------------------------------------- composer
+    def _build_composer(self) -> QFrame:
+        card = QFrame(self.centralwidget)
+        card.setObjectName("Card")
+        card.setMinimumWidth(380)
+        self.composeCard = card
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(14, 12, 14, 14)
+        layout.setSpacing(8)
 
-        self.radioDraft = QRadioButton(self.modeCard)
-        self.radioDraft.setObjectName("radioDraft")
-        mode_layout.addWidget(self.radioDraft)
+        layout.addWidget(_label("Μήνυμα", card, "CardTitle"))
 
-        self.radioSend = QRadioButton(self.modeCard)
-        self.radioSend.setObjectName("radioSend")
-        self.radioSend.setChecked(True)
-        mode_layout.addWidget(self.radioSend)
-        compose_header.addWidget(self.modeCard)
-
-        compose_card_layout.addLayout(compose_header)
-
-        self.txtSubject = QLineEdit(self.composeCard)
+        layout.addWidget(_label("Θέμα", card))
+        self.txtSubject = QLineEdit(card)
         self.txtSubject.setObjectName("txtSubject")
-        compose_card_layout.addWidget(self.txtSubject)
+        self.txtSubject.setPlaceholderText("π.χ. Βεβαίωση αποδοχών {ΕΠΩΝΥΜΟ}")
+        layout.addWidget(self.txtSubject)
 
-        self.editorCard = QFrame(self.composeCard)
+        self.editorCard = QFrame(card)
         self.editorCard.setObjectName("EditorCard")
         editor_layout = QVBoxLayout(self.editorCard)
-        editor_layout.setContentsMargins(12, 12, 12, 12)
-        editor_layout.setSpacing(10)
+        editor_layout.setContentsMargins(0, 0, 0, 0)
+        editor_layout.setSpacing(0)
 
-        toolbar = QHBoxLayout()
-        toolbar.setSpacing(8)
+        toolbar_frame = QFrame(self.editorCard)
+        toolbar_frame.setObjectName("EditorToolbar")
+        toolbar = QHBoxLayout(toolbar_frame)
+        toolbar.setContentsMargins(6, 4, 6, 4)
+        toolbar.setSpacing(4)
 
-        self.btnBold = QPushButton(self.editorCard)
-        self.btnBold.setObjectName("btnBold")
-        self.btnBold.setCheckable(True)
-        toolbar.addWidget(self.btnBold)
+        self.btnBold = _button("B", toolbar_frame, "btnBold", "tool")
+        self.btnItalic = _button("I", toolbar_frame, "btnItalic", "tool")
+        self.btnUnderline = _button("U", toolbar_frame, "btnUnderline", "tool")
+        for btn, tip in ((self.btnBold, "Έντονα"), (self.btnItalic, "Πλάγια"), (self.btnUnderline, "Υπογράμμιση")):
+            btn.setCheckable(True)
+            btn.setToolTip(tip)
+            toolbar.addWidget(btn)
+        bold_font = self.btnBold.font()
+        bold_font.setBold(True)
+        self.btnBold.setFont(bold_font)
+        italic_font = self.btnItalic.font()
+        italic_font.setItalic(True)
+        self.btnItalic.setFont(italic_font)
+        underline_font = self.btnUnderline.font()
+        underline_font.setUnderline(True)
+        self.btnUnderline.setFont(underline_font)
 
-        self.btnItalic = QPushButton(self.editorCard)
-        self.btnItalic.setObjectName("btnItalic")
-        self.btnItalic.setCheckable(True)
-        toolbar.addWidget(self.btnItalic)
+        separator = QFrame(toolbar_frame)
+        separator.setObjectName("ToolbarSeparator")
+        separator.setFixedWidth(1)
+        toolbar.addWidget(separator)
 
-        self.btnUnderline = QPushButton(self.editorCard)
-        self.btnUnderline.setObjectName("btnUnderline")
-        self.btnUnderline.setCheckable(True)
-        toolbar.addWidget(self.btnUnderline)
+        self.btnImportHtml = _button("Εισαγωγή HTML…", toolbar_frame, "btnImportHtml", "tool")
+        toolbar.addWidget(self.btnImportHtml)
+        self.btnViewHtml = _button("Προβολή αρχικού HTML", toolbar_frame, "btnViewHtml", "tool")
+        self.btnViewHtml.hide()
+        toolbar.addWidget(self.btnViewHtml)
+        self.btnTextEditor = _button("Επεξεργασία κειμένου", toolbar_frame, "btnTextEditor", "tool")
+        self.btnTextEditor.hide()
+        toolbar.addWidget(self.btnTextEditor)
+        toolbar.addStretch(1)
+        editor_layout.addWidget(toolbar_frame)
 
-        toolbar.addStretch()
-        editor_layout.addLayout(toolbar)
+        self.lblHtmlStatus = _label("", self.editorCard, "HtmlStatus", wrap=True)
+        self.lblHtmlStatus.hide()
+        editor_layout.addWidget(self.lblHtmlStatus)
 
         self.lblBody = QTextEdit(self.editorCard)
         self.lblBody.setObjectName("lblBody")
+        self.lblBody.setPlaceholderText("Γράψε εδώ το κείμενο του email. Χρησιμοποίησε πεδία όπως {ΟΝΟΜΑ}.")
+        self.lblBody.setFrameShape(QFrame.NoFrame)
         editor_layout.addWidget(self.lblBody, 1)
-        compose_card_layout.addWidget(self.editorCard, 1)
 
-        actions_row = QHBoxLayout()
-        actions_row.setSpacing(10)
+        layout.addWidget(self.editorCard, 1)
+        return card
 
-        self.btnValidate = QPushButton(self.composeCard)
-        self.btnValidate.setObjectName("btnValidate")
-        actions_row.addWidget(self.btnValidate)
+    # --------------------------------------------------------------- side tabs
+    def _build_side_tabs(self) -> QTabWidget:
+        tabs = QTabWidget(self.centralwidget)
+        tabs.setObjectName("SideTabs")
+        tabs.setMinimumWidth(240)
 
-        self.btnPreview = QPushButton(self.composeCard)
-        self.btnPreview.setObjectName("btnPreview")
-        actions_row.addWidget(self.btnPreview)
+        fields = QWidget()
+        fields_layout = QVBoxLayout(fields)
+        fields_layout.setContentsMargins(10, 10, 10, 10)
+        fields_layout.setSpacing(6)
+        self.lblPhHint = _label(
+            "Οι στήλες του Excel. Διπλό κλικ για αντιγραφή και επικόλλησε στο θέμα, στο κείμενο ή στα μοτίβα PDF.",
+            fields, "HelperLabel", wrap=True,
+        )
+        fields_layout.addWidget(self.lblPhHint)
+        self.listPlaceholders = QListWidget(fields)
+        self.listPlaceholders.setObjectName("listPlaceholders")
+        self.listPlaceholders.setSelectionMode(QAbstractItemView.SingleSelection)
+        fields_layout.addWidget(self.listPlaceholders, 1)
+        self.grpPlaceholders = fields
+        tabs.addTab(fields, "Πεδία")
 
-        self.btnCheck = QPushButton(self.composeCard)
-        self.btnCheck.setObjectName("btnCheck")
-        actions_row.addWidget(self.btnCheck)
-
-        actions_row.addStretch()
-
-        self.btnRun = QPushButton(self.composeCard)
-        self.btnRun.setObjectName("btnRun")
-        self.btnRun.setProperty("variant", "primary")
-        actions_row.addWidget(self.btnRun)
-
-        compose_card_layout.addLayout(actions_row)
-        compose_layout.addWidget(self.composeCard, 1)
-
-    def _build_right_sidebar(self):
-        self.rightSidebar = QFrame(self.centralwidget)
-        self.rightSidebar.setObjectName("SidebarCard")
-        self.rightSidebar.setMinimumWidth(320)
-        right_layout = QVBoxLayout(self.rightSidebar)
-        right_layout.setContentsMargins(18, 18, 18, 18)
-        right_layout.setSpacing(16)
-
-        self.grpPersonalPdf = QGroupBox(self.rightSidebar)
-        self.grpPersonalPdf.setObjectName("grpPersonalPdf")
-        pdf_layout = QVBoxLayout(self.grpPersonalPdf)
-        pdf_layout.setContentsMargins(16, 18, 16, 16)
-        pdf_layout.setSpacing(10)
-
-        self.lblPdfFolder = QLabel(self.grpPersonalPdf)
-        self.lblPdfFolder.setObjectName("FieldLabel")
-        pdf_layout.addWidget(self.lblPdfFolder)
-
-        pdf_folder_row = QHBoxLayout()
-        pdf_folder_row.setSpacing(8)
-
-        self.txtPdfFolderName = QLineEdit(self.grpPersonalPdf)
-        self.txtPdfFolderName.setObjectName("txtPdfFolderName")
-        self.txtPdfFolderName.setReadOnly(True)
-        pdf_folder_row.addWidget(self.txtPdfFolderName, 1)
-
-        self.btnBrowsePdfFolder = QPushButton(self.grpPersonalPdf)
-        self.btnBrowsePdfFolder.setObjectName("btnBrowsePdfFolder")
-        pdf_folder_row.addWidget(self.btnBrowsePdfFolder)
-        pdf_layout.addLayout(pdf_folder_row)
-
-        self.lblPdfPatterns = QLabel(self.grpPersonalPdf)
-        self.lblPdfPatterns.setObjectName("FieldLabel")
-        pdf_layout.addWidget(self.lblPdfPatterns)
-
-        self.listPdfPatterns = QListWidget(self.grpPersonalPdf)
-        self.listPdfPatterns.setObjectName("listPdfPatterns")
-        self.listPdfPatterns.setMinimumHeight(72)
-        pdf_layout.addWidget(self.listPdfPatterns, 1)
-
-        pdf_buttons = QHBoxLayout()
-        pdf_buttons.setSpacing(8)
-
-        self.btnAddPdfPattern = QPushButton(self.grpPersonalPdf)
-        self.btnAddPdfPattern.setObjectName("btnAddPdfPattern")
-        pdf_buttons.addWidget(self.btnAddPdfPattern)
-
-        self.btnRemovePdfPattern = QPushButton(self.grpPersonalPdf)
-        self.btnRemovePdfPattern.setObjectName("btnRemovePdfPattern")
-        pdf_buttons.addWidget(self.btnRemovePdfPattern)
-        pdf_layout.addLayout(pdf_buttons)
-
-        self.chkRequirePersonalPdf = QCheckBox(self.grpPersonalPdf)
-        self.chkRequirePersonalPdf.setObjectName("chkRequirePersonalPdf")
-        pdf_layout.addWidget(self.chkRequirePersonalPdf)
-        self.grpPersonalPdf.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
-        right_layout.addWidget(self.grpPersonalPdf)
-
-        self.attachmentsCard = QGroupBox(self.rightSidebar)
-        self.attachmentsCard.setObjectName("attachmentsCard")
-        attachments_layout = QVBoxLayout(self.attachmentsCard)
-        attachments_layout.setContentsMargins(16, 18, 16, 16)
-        attachments_layout.setSpacing(10)
-
-        self.lblAttachments = QLabel(self.attachmentsCard)
-        self.lblAttachments.setObjectName("FieldLabel")
-        attachments_layout.addWidget(self.lblAttachments)
-
-        attachments_buttons = QHBoxLayout()
-        attachments_buttons.setSpacing(8)
-
-        self.btnAddAttachments = QPushButton(self.attachmentsCard)
-        self.btnAddAttachments.setObjectName("btnAddAttachments")
-        attachments_buttons.addWidget(self.btnAddAttachments)
-
-        self.btnClearAttachments = QPushButton(self.attachmentsCard)
-        self.btnClearAttachments.setObjectName("btnClearAttachments")
-        attachments_buttons.addWidget(self.btnClearAttachments)
-        attachments_layout.addLayout(attachments_buttons)
-
-        self.listAttachments = QListWidget(self.attachmentsCard)
-        self.listAttachments.setObjectName("listAttachments")
-        self.listAttachments.setSelectionMode(QAbstractItemView.ExtendedSelection)
-        self.listAttachments.setMinimumHeight(84)
-        attachments_layout.addWidget(self.listAttachments, 1)
-        self.attachmentsCard.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
-        right_layout.addWidget(self.attachmentsCard)
-
-        self.grpRun = QGroupBox(self.rightSidebar)
-        self.grpRun.setObjectName("grpRun")
-        run_layout = QVBoxLayout(self.grpRun)
-        run_layout.setContentsMargins(16, 18, 16, 16)
-        run_layout.setSpacing(12)
-
-        self.txtLog = QPlainTextEdit(self.grpRun)
+        log = QWidget()
+        log_layout = QVBoxLayout(log)
+        log_layout.setContentsMargins(10, 10, 10, 10)
+        log_layout.setSpacing(6)
+        self.txtLog = QPlainTextEdit(log)
         self.txtLog.setObjectName("txtLog")
         self.txtLog.setReadOnly(True)
-        self.txtLog.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        run_layout.addWidget(self.txtLog, 1)
+        self.txtLog.setPlaceholderText("Η καταγραφή της αποστολής εμφανίζεται εδώ…")
+        log_layout.addWidget(self.txtLog, 1)
+        self.grpRun = log
+        tabs.addTab(log, "Καταγραφή")
 
-        self.progressBar = QProgressBar(self.grpRun)
+        self.sideTabs = tabs
+        return tabs
+
+    # -------------------------------------------------------------- action bar
+    def _build_action_bar(self) -> QFrame:
+        bar = QFrame(self.centralwidget)
+        bar.setObjectName("ActionBar")
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(18, 10, 18, 10)
+        layout.setSpacing(8)
+
+        self.btnValidate = _button("Έλεγχος", bar, "btnValidate")
+        self.btnValidate.setToolTip("Ελέγχει ότι έχουν συμπληρωθεί όλα τα απαραίτητα")
+        layout.addWidget(self.btnValidate)
+        self.btnPreview = _button("Προεπισκόπηση", bar, "btnPreview")
+        self.btnPreview.setToolTip("Δείχνει το email της 1ης γραμμής με τα συνημμένα του")
+        layout.addWidget(self.btnPreview)
+        self.btnCheck = _button("Δοκιμή", bar, "btnCheck")
+        self.btnCheck.setToolTip("Δοκιμαστικός έλεγχος: ελέγχει όλα τα emails και τα προσωπικά PDF χωρίς να στείλει τίποτα")
+        layout.addWidget(self.btnCheck)
+
+        self.progressBar = QProgressBar(bar)
         self.progressBar.setObjectName("progressBar")
         self.progressBar.setValue(0)
-        run_layout.addWidget(self.progressBar)
-        self.grpRun.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
-        right_layout.addWidget(self.grpRun, 1)
+        self.progressBar.setMinimumWidth(80)
+        self.progressBar.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        layout.addWidget(self.progressBar, 1)
 
-    def retranslateUi(self, MainWindow: QMainWindow):
-        MainWindow.setWindowTitle("AF Mailer")
-        self.lblEyebrow.setText("Bulk email operations")
-        self.lblHeroTitle.setText("Compose and launch personalized campaigns")
-        self.lblHeroSubtitle.setText(
-            "Ρύθμισε Excel δεδομένα, placeholders, προσωπικά PDFs και κάνε preview πριν στείλεις."
-        )
-        self.lblSummaryExcelLabel.setText("Data source")
-        self.lblSummaryExcelValue.setText("No Excel loaded")
-        self.lblSummaryRecipientsLabel.setText("Recipient column")
-        self.lblSummaryRecipientsValue.setText("Not selected")
-        self.lblSummaryAttachmentsLabel.setText("Attachments")
-        self.lblSummaryAttachmentsValue.setText("0 files")
-        self.lblSetupTitle.setText("Campaign setup")
-        self.lblDataTitle.setText("Recipients")
-        self.lblExcel.setText("Excel source")
-        self.txtExcel.setPlaceholderText("Select workbook")
-        self.btnBrowseExcel.setText("Browse")
-        self.lblEmailCol.setText("Email column")
-        self.lblMailProvider.setText("Mail account")
-        self.comboMailProvider.clear()
-        self.comboMailProvider.addItem("Outlook", "outlook")
-        self.comboMailProvider.addItem("Gmail", "gmail")
-        self.lblGmailUser.setText("Gmail address")
-        self.txtGmailUser.setPlaceholderText("name@gmail.com")
-        self.lblGmailPassword.setText("Gmail app password")
-        self.txtGmailPassword.setPlaceholderText("16-character app password")
-        self.lblGmailHint.setText("Use a Google app password, not your regular Gmail password.")
-        self.grpPlaceholders.setTitle("Placeholders")
-        self.lblPhHint.setText("Double click για αντιγραφή placeholder στο clipboard.")
-        self.lblComposeTitle.setText("Composer")
-        self.lblComposeSubtitle.setText("Στήσε το subject και το HTML body όπως σε σύγχρονο email editor.")
-        self.radioDraft.setText("Save draft")
-        self.radioSend.setText("Send now")
-        self.txtSubject.setPlaceholderText("Email subject")
-        self.btnBold.setText("B")
-        self.btnItalic.setText("I")
-        self.btnUnderline.setText("U")
-        self.lblBody.setPlaceholderText("Write your message body here...")
-        self.btnValidate.setText("Validate")
-        self.btnPreview.setText("Preview")
-        self.btnCheck.setText("Dry run")
-        self.btnRun.setText("Start send")
-        self.grpPersonalPdf.setTitle("Personal PDFs")
-        self.lblPdfFolder.setText("PDF folder")
-        self.txtPdfFolderName.setPlaceholderText("No folder selected")
-        self.btnBrowsePdfFolder.setText("Browse")
-        self.lblPdfPatterns.setText("Filename patterns")
-        self.btnAddPdfPattern.setText("Add")
-        self.btnRemovePdfPattern.setText("Remove")
-        self.chkRequirePersonalPdf.setText("Require personal PDF for every recipient")
-        self.attachmentsCard.setTitle("Shared attachments")
-        self.lblAttachments.setText("Files sent to all recipients")
-        self.btnAddAttachments.setText("Add files")
-        self.btnClearAttachments.setText("Clear")
-        self.grpRun.setTitle("Activity")
-        self.txtLog.setPlaceholderText("Run logs appear here...")
+        self.modeCard = QFrame(bar)
+        self.modeCard.setObjectName("ModeSwitch")
+        mode_layout = QHBoxLayout(self.modeCard)
+        mode_layout.setContentsMargins(10, 0, 10, 0)
+        mode_layout.setSpacing(12)
+        self.radioDraft = QRadioButton("Πρόχειρα", self.modeCard)
+        self.radioDraft.setObjectName("radioDraft")
+        mode_layout.addWidget(self.radioDraft)
+        self.radioSend = QRadioButton("Άμεση αποστολή", self.modeCard)
+        self.radioDraft.setToolTip("Τα emails αποθηκεύονται στα Πρόχειρα του Outlook για έλεγχο πριν την αποστολή.")
+        self.radioSend.setObjectName("radioSend")
+        self.radioSend.setChecked(True)
+        mode_layout.addWidget(self.radioSend)
+        self.modeGroup = QButtonGroup(bar)
+        self.modeGroup.addButton(self.radioDraft)
+        self.modeGroup.addButton(self.radioSend)
+        layout.addWidget(self.modeCard)
+
+        self.btnRun = _button("Έναρξη αποστολής", bar, "btnRun", "primary")
+        layout.addWidget(self.btnRun)
+        return bar

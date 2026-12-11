@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import math
 import re
 import socket
+import unicodedata
 
 PLACEHOLDER_RE = re.compile(r"\{([A-Za-zΑ-Ωα-ω0-9_]+)\}")
 EMAIL_RE = re.compile(
@@ -30,20 +32,34 @@ def is_valid_email(value: str, check_domain: bool = False) -> bool:
         return False
 
 
+def _is_missing(value) -> bool:
+    # Only real missing values (None / NaN). The text "Nan" or "NA" is data.
+    if value is None:
+        return True
+    try:
+        return isinstance(value, float) and math.isnan(value)
+    except TypeError:
+        return False
+
+
+def _is_afm_column(name: str) -> bool:
+    """AFM / ΑΦΜ / Α.Φ.Μ. / a.f.m (any case, accents, dots or spaces)."""
+    decomposed = unicodedata.normalize("NFD", name)
+    letters = "".join(ch for ch in decomposed if ch.isalnum()).upper()
+    return letters in {"AFM", "ΑΦΜ"}
+
+
 def normalize_mapping(row: dict) -> dict[str, str]:
     normalized = {}
     for key, value in row.items():
         key_str = str(key)
-        if value is None:
+        if _is_missing(value):
             normalized[key_str] = ""
             continue
 
         value_str = str(value).strip()
-        if value_str.lower() == "nan":
-            normalized[key_str] = ""
-            continue
 
-        if key_str.strip().lower() == "afm":
+        if _is_afm_column(key_str):
             afm_value = value_str
             # Excel numeric cells may appear as floats (e.g. "12345678.0").
             if AFM_FLOAT_RE.fullmatch(afm_value):
