@@ -100,7 +100,7 @@ class MainWindow(QMainWindow):
                 available.y() + (available.height() - height) // 2,
             )
 
-    # ---------------------------------------------------------------- settings
+    # settings
     def _restore_settings(self):
         s = self._settings
         geometry = s.value("window/geometry")

@@ -141,7 +141,7 @@ class Ui_MainWindow(object):
         self.statusbar.setObjectName("statusbar")
         MainWindow.setStatusBar(self.statusbar)
 
-    # ------------------------------------------------------------------ top bar
+    # top bar
     def _build_top_bar(self) -> QFrame:
         bar = QFrame(self.centralwidget)
         bar.setObjectName("TopBar")
@@ -175,7 +175,7 @@ class Ui_MainWindow(object):
         self.lblSummaryAttachmentsValue = chip("Κοινά συνημμένα", "0")
         return bar
 
-    # ------------------------------------------------------------- setup panel
+    # setup panel
     def _build_setup_panel(self) -> QScrollArea:
         scroll = QScrollArea(self.centralwidget)
         scroll.setObjectName("SetupScroll")
@@ -385,7 +385,7 @@ class Ui_MainWindow(object):
         layout.addLayout(buttons)
         return card
 
-    # ---------------------------------------------------------------- composer
+    # composer
     def _build_composer(self) -> QFrame:
         card = QFrame(self.centralwidget)
         card.setObjectName("Card")
@@ -461,7 +461,7 @@ class Ui_MainWindow(object):
         layout.addWidget(self.editorCard, 1)
         return card
 
-    # --------------------------------------------------------------- side tabs
+    # side tabs
     def _build_side_tabs(self) -> QTabWidget:
         tabs = QTabWidget(self.centralwidget)
         tabs.setObjectName("SideTabs")
@@ -498,7 +498,7 @@ class Ui_MainWindow(object):
         self.sideTabs = tabs
         return tabs
 
-    # -------------------------------------------------------------- action bar
+    # action bar
     def _build_action_bar(self) -> QFrame:
         bar = QFrame(self.centralwidget)
         bar.setObjectName("ActionBar")

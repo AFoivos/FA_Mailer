@@ -154,7 +154,7 @@ class BrevoClient:
         self.timeout = timeout
         self._ssl = ssl.create_default_context()
 
-    # ------------------------------------------------------------------ http
+    # http
     def _request(self, method: str, path: str, payload: dict | None = None) -> dict:
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
         headers = {"api-key": self.api_key, "accept": "application/json"}
@@ -227,7 +227,7 @@ class BrevoClient:
         text = f"{explanation}\nΑπάντηση Brevo: {detail}" if explanation else f"Brevo: {detail}"
         return BrevoError(text, status=exc.code, code=code)
 
-    # ------------------------------------------------------------------- api
+    # api
     def get_account(self) -> dict:
         return self._request("GET", "/account")
 
