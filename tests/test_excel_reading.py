@@ -62,6 +62,14 @@ class ExcelReadingTests(unittest.TestCase):
         self.assertEqual(safe_format("{KODIKOS}.pdf", self.rows[0]), "001.pdf")
         self.assertEqual(safe_format("{ΑΦΜ}.pdf", self.rows[0]), "012345678.pdf")
 
+    def test_column_names_with_accents_or_spaces_are_filled(self):
+        row = {"Επώνυμο": "Παπαδοπούλου", "E MAIL": "a@example.com"}
+        self.assertEqual(safe_format("{Επώνυμο}, {E MAIL}", row), "Παπαδοπούλου, a@example.com")
+
+    def test_braces_that_are_not_columns_are_left_alone(self):
+        css = "<style>p {color: red}</style>{Άγνωστο}"
+        self.assertEqual(safe_format(css, {"Επώνυμο": "x"}), css)
+
     def test_nrows_reads_only_first_row(self):
         df = read_recipients(str(self.path), nrows=1)
         self.assertEqual(len(df), 1)

@@ -5,7 +5,7 @@ import re
 import socket
 import unicodedata
 
-PLACEHOLDER_RE = re.compile(r"\{([A-Za-zΑ-Ωα-ω0-9_]+)\}")
+PLACEHOLDER_RE = re.compile(r"\{([^{}]+)\}")
 EMAIL_RE = re.compile(
     r"^[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9-]+(?:\.[A-Z0-9-]+)+$",
     re.IGNORECASE,
