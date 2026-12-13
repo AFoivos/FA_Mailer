@@ -18,6 +18,7 @@ from app.ui_main_window import Ui_MainWindow
 from app.services.mailer_worker import BulkMailerWorker
 from app.services.check_worker import EmailCheckWorker
 from app.services.brevo_client import (
+    ALLOWED_ATTACHMENT_EXTENSIONS,
     BrevoClient,
     BrevoError,
     api_key_problem,
@@ -44,6 +45,19 @@ from PySide6.QtWidgets import (
     QTextEdit,
     QPushButton,
     QLabel,
+    QTreeView,
+    QHeaderView,
+)
+
+ATTACHMENT_FILE_FILTER = ";;".join(
+    [
+        "Υποστηριζόμενα αρχεία ("
+        + " ".join(f"*.{ext}" for ext in sorted(ALLOWED_ATTACHMENT_EXTENSIONS))
+        + ")",
+        "Αρχεία PDF (*.pdf)",
+        "Εικόνες (*.png *.jpg *.jpeg *.gif *.bmp *.tif *.tiff)",
+        "Όλα τα αρχεία (*)",
+    ]
 )
 
 
@@ -540,15 +554,23 @@ class MainWindow(QMainWindow):
         self.ui.radioDraft.setToolTip("" if drafts_supported else "Τα πρόχειρα υποστηρίζονται μόνο με Outlook.")
         self._refresh_summary()
 
+    def _last_dir(self, key: str) -> str:
+        folder = self._settings.value(f"dirs/{key}", "", str) or ""
+        return folder if folder and Path(folder).is_dir() else ""
+
+    def _remember_dir(self, key: str, folder: str) -> None:
+        self._settings.setValue(f"dirs/{key}", folder)
+
     def add_common_attachments(self):
         paths, _ = QFileDialog.getOpenFileNames(
             self,
             "Επιλογή κοινών συνημμένων",
-            "",
-            "Αρχεία PDF (*.pdf);;Όλα τα αρχεία (*.*)",
+            self._last_dir("attachments"),
+            ATTACHMENT_FILE_FILTER,
         )
         if not paths:
             return
+        self._remember_dir("attachments", str(Path(paths[0]).parent))
 
         added = 0
         for p in paths:
@@ -568,13 +590,36 @@ class MainWindow(QMainWindow):
         self._refresh_summary()
 
     def pick_personal_pdf_folder(self):
-        folder = QFileDialog.getExistingDirectory(self, "Επιλογή φακέλου προσωπικών PDF", "")
-        if not folder:
+        # The native Windows folder picker never shows files, which makes a folder full
+        # of PDFs look empty. Qt's own dialog shows the PDFs inside each folder.
+        dialog = QFileDialog(self, "Επιλογή φακέλου προσωπικών PDF", self.personal_pdf_folder or self._last_dir("pdf_folder"))
+        dialog.setFileMode(QFileDialog.FileMode.Directory)
+        dialog.setOption(QFileDialog.Option.DontUseNativeDialog, True)
+        dialog.setOption(QFileDialog.Option.ShowDirsOnly, False)
+        dialog.setNameFilter("Αρχεία PDF (*.pdf)")
+        dialog.setLabelText(QFileDialog.DialogLabel.Accept, "Επιλογή φακέλου")
+        dialog.setLabelText(QFileDialog.DialogLabel.Reject, "Άκυρο")
+        dialog.resize(820, 520)
+        for view in dialog.findChildren(QTreeView):
+            view.header().setSectionResizeMode(0, QHeaderView.Stretch)
+        if dialog.exec() != QDialog.Accepted or not dialog.selectedFiles():
             return
+        folder = dialog.selectedFiles()[0]
+        if Path(folder).is_file():
+            folder = str(Path(folder).parent)
 
         self.personal_pdf_folder = str(Path(folder).resolve())
+        self._remember_dir("pdf_folder", self.personal_pdf_folder)
         self.ui.txtPdfFolderName.setText(self._foldername_only(self.personal_pdf_folder))
-        self._log(f"Personal PDF folder: {self._foldername_only(self.personal_pdf_folder)}")
+        pdf_count = sum(1 for p in Path(self.personal_pdf_folder).iterdir() if p.suffix.lower() == ".pdf")
+        self._log(f"Personal PDF folder: {self._foldername_only(self.personal_pdf_folder)} ({pdf_count} PDF)")
+        if pdf_count == 0:
+            QMessageBox.warning(
+                self,
+                "Δεν βρέθηκαν PDF",
+                "Ο φάκελος που επιλέξατε δεν περιέχει αρχεία PDF.\n"
+                "Επιλέξτε τον φάκελο που περιέχει απευθείας τα προσωπικά PDF.",
+            )
 
     def add_pdf_pattern(self):
         text, ok = QInputDialog.getText(
